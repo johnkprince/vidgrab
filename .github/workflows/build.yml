@@ -118,6 +118,15 @@ jobs:
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.withContext
           import java.io.File
+          import android.net.Uri
+          import android.webkit.CookieManager
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import kotlinx.coroutines.suspendCancellableCoroutine
+          import kotlinx.coroutines.withTimeout
+          import kotlin.coroutines.resume
+          import org.json.JSONObject
 
           private val Violet = Color(0xFF8B5CF6)
           private val Pink = Color(0xFFEC4899)
@@ -230,25 +239,132 @@ jobs:
               }
           }
 
+          private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+          private const val RESOLVE_JS = """
+          (function(){
+            var tries=0;
+            function done(o){ Bridge.result(JSON.stringify(o)); }
+            async function go(){
+              tries++;
+              var keys=Object.keys(window).filter(function(k){return k.indexOf('flashvars_')===0;});
+              if(!keys.length){
+                if(tries>25){ done({err:'no video data found on page (age gate or layout change)'}); return; }
+                setTimeout(go,1000); return;
+              }
+              try{
+                var fv=window[keys[0]];
+                var md=fv.mediaDefinitions||[];
+                var items=[];
+                for(var i=0;i<md.length;i++){
+                  var m=md[i];
+                  if(!m.videoUrl) continue;
+                  var u=new URL(m.videoUrl,location.href).href;
+                  var ql=parseInt(m.quality)||0;
+                  if(m.format==='hls'){ items.push({format:'hls',quality:ql,url:u}); }
+                  else if(m.format==='mp4'){
+                    try{
+                      var r=await fetch(u,{credentials:'include'});
+                      var l=await r.json();
+                      for(var k=0;k<l.length;k++){ items.push({format:'mp4',quality:parseInt(l[k].quality)||0,url:l[k].videoUrl}); }
+                    }catch(e){ if(/^https?:.*[.]mp4/.test(u)) items.push({format:'mp4',quality:ql,url:u}); }
+                  }
+                }
+                done({title:(fv.video_title||document.title),items:items});
+              }catch(e){ done({err:String(e)}); }
+            }
+            go();
+          })();
+          """
+
+          private class Bridge(val onResult: (String) -> Unit) {
+              @JavascriptInterface
+              fun result(s: String) { onResult(s) }
+          }
+
+          private class Picked(val url: String, val title: String)
+          private class Cand(val f: String, val qu: Int, val u: String)
+
+          private fun buildRequest(url: String, dir: File, q: Int, title: String?, fallback: Boolean): YoutubeDLRequest {
+              val name = title?.replace(Regex("[^A-Za-z0-9 ._-]"), "")?.trim()?.take(80)?.ifBlank { "video" }
+              return YoutubeDLRequest(url).apply {
+                  addOption("-o", if (name != null) "${dir.absolutePath}/${name}.%(ext)s" else "${dir.absolutePath}/%(title).80s.%(ext)s")
+                  addOption("--no-playlist"); addOption("--no-warnings")
+                  addOption("--retries", "5"); addOption("--extractor-retries", "5")
+                  addOption("--socket-timeout", "30"); addOption("--sleep-requests", "1")
+                  addOption("--user-agent", UA)
+                  if (fallback) addOption("--add-header", "Referer:https://www.pornhub.org/")
+                  val h = if (fallback) "<=?" else "<="
+                  when (q) {
+                      0 -> addOption("-f", "bv*+ba/b")
+                      1 -> addOption("-f", "bv*[height${h}1080]+ba/b[height${h}1080]")
+                      2 -> addOption("-f", "bv*[height${h}720]+ba/b[height${h}720]")
+                      else -> { addOption("-x"); addOption("--audio-format", "mp3") }
+                  }
+                  if (q != 3) addOption("--merge-output-format", "mp4")
+              }
+          }
+
+          private suspend fun resolveViaWebView(ctx: Context, pageUrl: String, q: Int): Picked {
+              val raw = withTimeout(60_000L) {
+                  withContext(Dispatchers.Main) {
+                      suspendCancellableCoroutine<String> { cont ->
+                          val wv = WebView(ctx.applicationContext)
+                          val cleanup = { launchUi { try { wv.stopLoading(); wv.destroy() } catch (e: Exception) { } } }
+                          cont.invokeOnCancellation { cleanup() }
+                          val cm = CookieManager.getInstance()
+                          cm.setAcceptCookie(true)
+                          val origin = "https://" + Uri.parse(pageUrl).host
+                          listOf("accessAgeDisclaimerPH", "accessAgeDisclaimerUK", "accessPH", "age_verified").forEach { cm.setCookie(origin, "${it}=1; Path=/") }
+                          wv.settings.javaScriptEnabled = true
+                          wv.settings.domStorageEnabled = true
+                          wv.addJavascriptInterface(Bridge { s -> if (cont.isActive) { cont.resume(s); cleanup() } }, "Bridge")
+                          var injected = false
+                          wv.webViewClient = object : WebViewClient() {
+                              override fun onPageFinished(view: WebView, u: String?) {
+                                  if (!injected) { injected = true; view.evaluateJavascript(RESOLVE_JS, null) }
+                              }
+                          }
+                          wv.loadUrl(pageUrl)
+                      }
+                  }
+              }
+              val o = JSONObject(raw)
+              if (o.has("err")) error(o.getString("err"))
+              val arr = o.getJSONArray("items")
+              val items = (0 until arr.length()).map {
+                  val a = arr.getJSONObject(it)
+                  Cand(a.optString("format"), a.optInt("quality", 0), a.optString("url"))
+              }.filter { it.u.startsWith("http") }
+              val limit = when (q) { 1 -> 1080; 2 -> 720; else -> 99999 }
+              val mp4 = items.filter { it.f == "mp4" && it.qu > 0 }
+              val pick = mp4.filter { it.qu <= limit }.maxByOrNull { it.qu } ?: mp4.minByOrNull { it.qu }
+              val chosen = pick ?: items.firstOrNull { it.f == "hls" } ?: error("no streams found")
+              return Picked(chosen.u, o.optString("title", "video"))
+          }
+
           suspend fun download(ctx: Context, url: String, q: Int, onUpdate: (Float, String) -> Unit) =
               withContext(Dispatchers.IO) {
                   val dir = File(ctx.getExternalFilesDir(null), "dl").apply { deleteRecursively(); mkdirs() }
-                  val req = YoutubeDLRequest(url).apply {
-                      addOption("-o", "${dir.absolutePath}/%(title).80s.%(ext)s")
-                      addOption("--no-playlist"); addOption("--no-warnings")
-                      addOption("--retries", "5"); addOption("--extractor-retries", "5")
-                      addOption("--socket-timeout", "30"); addOption("--sleep-requests", "1")
-                      addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                      when (q) {
-                          0 -> addOption("-f", "bv*+ba/b")
-                          1 -> addOption("-f", "bv*[height<=1080]+ba/b[height<=1080]")
-                          2 -> addOption("-f", "bv*[height<=720]+ba/b[height<=720]")
-                          else -> { addOption("-x"); addOption("--audio-format", "mp3") }
+                  try {
+                      YoutubeDL.getInstance().execute(buildRequest(url, dir, q, null, false)) { p, _, line ->
+                          launchUi { onUpdate(p / 100f, line) }
                       }
-                      if (q != 3) addOption("--merge-output-format", "mp4")
-                  }
-                  YoutubeDL.getInstance().execute(req) { p, _, line ->
-                      launchUi { onUpdate(p / 100f, line) }
+                  } catch (e: Exception) {
+                      val m = e.message.orEmpty()
+                      val netFail = m.contains("Connection reset") || m.contains("timed out") || m.contains("Unable to download webpage")
+                      if (!netFail || !url.contains("pornhub", true)) throw e
+                      launchUi { onUpdate(0f, "Retrying via browser engine…") }
+                      try {
+                          val pk = resolveViaWebView(ctx, url, q)
+                          dir.listFiles()?.forEach { it.delete() }
+                          launchUi { onUpdate(0f, "Downloading…") }
+                          YoutubeDL.getInstance().execute(buildRequest(pk.url, dir, q, pk.title, true)) { p, _, line ->
+                              launchUi { onUpdate(p / 100f, line) }
+                          }
+                      } catch (e2: Exception) {
+                          throw Exception("ERROR: browser fallback failed: " + e2.message.orEmpty().lines().lastOrNull { it.isNotBlank() }.orEmpty())
+                      }
                   }
                   val f = dir.listFiles()!!.maxByOrNull { it.lastModified() } ?: error("No file produced")
                   val cv = ContentValues().apply {
