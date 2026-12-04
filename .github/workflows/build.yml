@@ -236,7 +236,6 @@ jobs:
                   val req = YoutubeDLRequest(url).apply {
                       addOption("-o", "${dir.absolutePath}/%(title).80s.%(ext)s")
                       addOption("--no-playlist"); addOption("--no-warnings")
-                      addOption("--force-ipv4")
                       addOption("--retries", "5"); addOption("--extractor-retries", "5")
                       addOption("--socket-timeout", "30"); addOption("--sleep-requests", "1")
                       addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
