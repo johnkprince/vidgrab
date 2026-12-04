@@ -143,11 +143,17 @@ jobs:
               var progress by remember { mutableFloatStateOf(0f) }
               var status by remember { mutableStateOf("Paste a link to get started") }
               var busy by remember { mutableStateOf(false) }
+              var ready by remember { mutableStateOf(false) }
 
               LaunchedEffect(Unit) {
                   withContext(Dispatchers.IO) {
-                      try { YoutubeDL.getInstance().init(ctx); FFmpeg.getInstance().init(ctx) }
-                      catch (e: Exception) { status = "Setup failed: ${e.message}" }
+                      try {
+                          YoutubeDL.getInstance().init(ctx); FFmpeg.getInstance().init(ctx)
+                          status = "Updating download engine…"
+                          try { YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.NIGHTLY) } catch (e: Exception) { }
+                          status = "Paste a link to get started"
+                          ready = true
+                      } catch (e: Exception) { status = "Setup failed: ${e.message}" }
                   }
               }
 
@@ -186,20 +192,23 @@ jobs:
                           }
                           Box(
                               Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp))
-                                  .background(Brush.horizontalGradient(listOf(Violet, Pink)).let { if (busy) Brush.horizontalGradient(listOf(Color.Gray, Color.DarkGray)) else it })
-                                  .clickable(enabled = !busy && url.startsWith("http")) {
+                                  .background(Brush.horizontalGradient(listOf(Violet, Pink)).let { if (busy || !ready) Brush.horizontalGradient(listOf(Color.Gray, Color.DarkGray)) else it })
+                                  .clickable(enabled = ready && !busy && url.startsWith("http")) {
                                       busy = true; progress = 0f; status = "Starting…"
                                       scope.launch {
                                           status = try {
                                               download(ctx, url.trim(), q) { p, line -> progress = p; status = line.take(60) }
                                               "Saved to Downloads/VidGrab ✓"
-                                          } catch (e: Exception) { "Error: ${e.message?.take(120)}" }
+                                          } catch (e: Exception) {
+                                              val lines = e.message.orEmpty().lines().filter { it.isNotBlank() }
+                                              "Error: " + (lines.lastOrNull { it.contains("ERROR") } ?: lines.lastOrNull().orEmpty()).take(160)
+                                          }
                                           busy = false
                                       }
                                   },
                               contentAlignment = Alignment.Center
                           ) {
-                              Text(if (busy) "Downloading…" else "Download", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                              Text(if (!ready) "Preparing…" else if (busy) "Downloading…" else "Download", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                           }
                           LinearProgressIndicator(
                               progress = { progress.coerceIn(0f, 1f) }, color = Pink,
@@ -221,7 +230,7 @@ jobs:
                   val dir = File(ctx.getExternalFilesDir(null), "dl").apply { deleteRecursively(); mkdirs() }
                   val req = YoutubeDLRequest(url).apply {
                       addOption("-o", "${dir.absolutePath}/%(title).80s.%(ext)s")
-                      addOption("--no-playlist")
+                      addOption("--no-playlist"); addOption("--no-warnings")
                       when (q) {
                           0 -> addOption("-f", "bv*+ba/b")
                           1 -> addOption("-f", "bv*[height<=1080]+ba/b[height<=1080]")
